@@ -317,7 +317,9 @@ async fn migrations_ignore_api_statement_timeout(db: PgPool) {
         .execute(&pool)
         .await
         .unwrap_err();
-    let code = err.as_database_error().and_then(|e| e.code());
+    let code = err
+        .as_database_error()
+        .and_then(sqlx::error::DatabaseError::code);
     assert_eq!(code.as_deref(), Some("57014"), "{err}");
 
     // Те же параметры подключения, из которых построен пул API.

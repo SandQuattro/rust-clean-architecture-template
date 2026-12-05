@@ -8,6 +8,9 @@ ignore = [
     # paste приходит через tikv-jemalloc-ctl 0.7.0 (последний выпуск); это уведомление
     # о прекращении сопровождения, не уязвимость. Замены без смены аллокатора нет.
     { id = "RUSTSEC-2024-0436", reason = "paste via tikv-jemalloc-ctl 0.7.0 (latest); unmaintained notice, not a vulnerability" },
+    # humantime приходит только через опциональную dev-фичу tokio-console (console-subscriber 0.5.0);
+    # уведомление о прекращении сопровождения, не уязвимость; в prod-сборку не входит.
+    { id = "RUSTSEC-2026-0542", reason = "humantime via optional console-subscriber 0.5.0 (tokio-console feature); unmaintained notice, not a vulnerability" },
 ]
 
 [licenses]

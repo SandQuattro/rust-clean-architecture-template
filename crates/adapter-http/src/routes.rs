@@ -18,7 +18,7 @@ use axum::{
     routing::get,
 };
 
-use crate::{dto::*, handlers, problem::Problem, usecase::UserUseCase};
+use crate::{dto::UserDto, handlers, problem::Problem, usecase::UserUseCase};
 
 const TITLE: &str = "Clean Architecture Template";
 const TAG: &str = "Users";
@@ -46,6 +46,10 @@ fn api_info(api: TransformOpenApi<'_>) -> TransformOpenApi<'_> {
                 scheme: "bearer".to_owned(),
                 bearer_format: Some("JWT".to_owned()),
                 description: None,
+                #[allow(
+                    clippy::default_trait_access,
+                    reason = "IndexMap is an indirect type from aide"
+                )]
                 extensions: Default::default(),
             },
         )
@@ -54,6 +58,7 @@ fn api_info(api: TransformOpenApi<'_>) -> TransformOpenApi<'_> {
 
 /// Строит роутер (состояние — `Arc<U>`) и OpenAPI-документ.
 /// Документ сгенерирован из типов и обработчиков; схемы вручную не пишутся.
+#[allow(clippy::too_many_lines, reason = "declarative OpenAPI route table")]
 pub fn build<U: UserUseCase>(usecase: U) -> (Router, OpenApi) {
     let mut api = OpenApi::default();
     let router =

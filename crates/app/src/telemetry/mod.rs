@@ -88,7 +88,7 @@ impl Telemetry {
 }
 
 /// Ставит глобальные subscriber `tracing` (fmt- и OTel-слои), хук паники,
-/// пропагатор W3C TraceContext и регистратор метрик Prometheus.
+/// пропагатор W3C `TraceContext` и регистратор метрик Prometheus.
 ///
 /// Вызывается один раз внутри рантайма tokio (см. [`tracer_provider`]).
 pub fn init(settings: &TelemetrySettings<'_>) -> Result<Telemetry, TelemetryError> {
@@ -128,7 +128,7 @@ fn subscriber<W>(
 where
     W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
 {
-    tracing_subscriber::registry()
+    let registry = tracing_subscriber::registry()
         .with(
             fmt_layer(settings.json, writer)
                 .with_filter(level_filter(settings.level, settings.debug)),
@@ -137,7 +137,16 @@ where
             tracing_opentelemetry::layer()
                 .with_tracer(tracer)
                 .with_filter(span_filter(settings.debug)),
-        )
+        );
+
+    #[cfg(feature = "tokio-console")]
+    let registry = registry.with(
+        console_subscriber::ConsoleLayer::builder()
+            .with_default_env()
+            .spawn(),
+    );
+
+    registry
 }
 
 /// Заменяет стандартный хук паники (печать в stderr) записью `error!` в общий

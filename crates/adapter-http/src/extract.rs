@@ -85,15 +85,15 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Problem> {
         let Path(value) = Path::<T>::from_request_parts(parts, state)
             .await
-            .map_err(path_problem)?;
+            .map_err(|rej| path_problem(&rej))?;
         value.validate().map_err(|r| garde_problem("path", &r))?;
         Ok(Self(value))
     }
 }
 
-fn path_problem(rej: PathRejection) -> Problem {
-    let PathRejection::FailedToDeserializePathParams(err) = &rej else {
-        return rejection_problem(&rej);
+fn path_problem(rej: &PathRejection) -> Problem {
+    let PathRejection::FailedToDeserializePathParams(err) = rej else {
+        return rejection_problem(rej);
     };
     let key = match err.kind() {
         ErrorKind::ParseErrorAtKey { key, .. }
@@ -107,7 +107,7 @@ fn path_problem(rej: PathRejection) -> Problem {
             location: format!("path.{key}"),
             value: None,
         }]),
-        None => rejection_problem(&rej),
+        None => rejection_problem(rej),
     }
 }
 

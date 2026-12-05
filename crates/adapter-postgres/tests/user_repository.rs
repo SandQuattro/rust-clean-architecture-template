@@ -131,7 +131,7 @@ async fn get_all_users_huge_offset_returns_empty(pool: PgPool) {
 
     let users = repo.get_all_users(i64::MAX, 1000).await.unwrap();
 
-    assert!(users.is_empty());
+    assert_eq!(users, []);
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -162,7 +162,7 @@ async fn users_with_orders_aligns_ids_and_amounts(pool: PgPool) {
     assert_eq!(pairs, vec![(1, 10), (2, 20), (3, 30)]);
     assert!(result[0].orders.iter().all(|o| o.user_id == user));
     assert_eq!(result[1].id, lonely);
-    assert!(result[1].orders.is_empty());
+    assert_eq!(result[1].orders, []);
 }
 
 #[sqlx::test(migrations = "../../migrations")]

@@ -49,7 +49,7 @@ pub struct RouterSettings {
     pub read_timeout: Duration,
     /// Предел паузы между фрагментами тела ответа (`HTTP_WRITE_TIMEOUT`).
     pub write_timeout: Duration,
-    /// Подключить dev-маршруты (`/debug/pprof/heap`).
+    /// Подключить dev-маршруты (`/debug/pprof/heap`, `/debug/pprof/profile`).
     pub dev_routes: bool,
 }
 
@@ -86,7 +86,9 @@ pub fn build_router<U: UserUseCase>(
         .route("/readyz", get(probes::readyz).with_state(ready_pool))
         .route("/metrics", get(render_metrics).with_state((metrics, pool)));
     if settings.dev_routes {
-        service = service.route("/debug/pprof/heap", get(profiling::heap_profile));
+        service = service
+            .route("/debug/pprof/heap", get(profiling::heap_profile))
+            .route("/debug/pprof/profile", get(profiling::cpu_profile));
     }
 
     api.merge(service).layer(

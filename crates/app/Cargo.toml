@@ -13,17 +13,23 @@ path = "src/lib.rs"
 name = "clean-arch-template"
 path = "src/main.rs"
 
+[features]
+# Live-инспектор задач Tokio (подключение утилитой `tokio-console`).
+# Требует `RUSTFLAGS="--cfg tokio_unstable"` при сборке; в prod-сборку не включается.
+tokio-console = ["dep:console-subscriber", "tokio/tracing"]
+
 [dependencies]
 adapter-http = { path = "../adapter-http" }
 adapter-postgres = { path = "../adapter-postgres" }
 domain = { path = "../domain" }
-axum = { workspace = true, features = ["tokio", "http1", "matched-path"] }
+axum = { workspace = true, features = ["tokio", "http1", "matched-path", "query"] }
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 axum-tracing-opentelemetry = { workspace = true, features = ["tracing_level_info"] }
 tower = { workspace = true, features = ["limit", "load-shed", "timeout", "util"] }
 tower-http = { workspace = true, features = ["catch-panic", "timeout"] }
 config.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["json"] }
@@ -37,6 +43,7 @@ metrics-process.workspace = true
 sqlx = { workspace = true, features = ["migrate"] }
 tokio = { workspace = true, features = ["time", "macros", "net", "rt-multi-thread", "signal", "sync"] }
 tokio-util.workspace = true
+console-subscriber = { workspace = true, optional = true }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator.workspace = true
@@ -47,6 +54,10 @@ tikv-jemalloc-ctl = { workspace = true, features = ["stats"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 jemalloc_pprof.workspace = true
 tikv-jemallocator = { workspace = true, features = ["profiling"] }
+
+# CPU-профиль (`/debug/pprof/profile`): pprof-rs (сигнальный сэмплер) работает на Unix.
+[target.'cfg(unix)'.dependencies]
+pprof.workspace = true
 
 [dev-dependencies]
 reqwest = { workspace = true, features = ["json"] }

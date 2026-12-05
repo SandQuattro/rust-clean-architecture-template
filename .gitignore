@@ -11,4 +11,5 @@ prometheus_volume/*
 .vscode
 .DS_Store
 *.heap
+*.cpu
 k6-results/

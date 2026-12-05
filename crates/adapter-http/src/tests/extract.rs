@@ -145,9 +145,8 @@ async fn valid_path_masks_internal_rejection() {
     // Запрос без внутренних параметров маршрутизатора: axum отвечает MissingPathParams (500),
     // текст axum наружу не уходит.
     let (mut parts, ()) = Request::new(()).into_parts();
-    let rej = match ValidPath::<PathProbe>::from_request_parts(&mut parts, &()).await {
-        Ok(_) => panic!("expected rejection"),
-        Err(rej) => rej,
+    let Err(rej) = ValidPath::<PathProbe>::from_request_parts(&mut parts, &()).await else {
+        panic!("expected rejection");
     };
     assert_eq!(rej.status, 500);
     assert_eq!(rej.detail, "internal server error");

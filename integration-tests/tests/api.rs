@@ -42,7 +42,13 @@ async fn wait_ready(client: &Client, base: &str) {
             Ok(resp) => last = format!("status {}", resp.status()),
             Err(err) => last = err.to_string(),
         }
-        eprintln!("{url} is not ready (attempt {attempt}/{READY_ATTEMPTS}): {last}");
+        #[allow(
+            clippy::print_stderr,
+            reason = "integration test readiness diagnostics"
+        )]
+        {
+            eprintln!("{url} is not ready (attempt {attempt}/{READY_ATTEMPTS}): {last}");
+        }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     panic!("{url} is not available after {READY_ATTEMPTS} attempts: {last}");
