@@ -115,7 +115,6 @@ fn settings() -> RouterSettings {
         max_concurrency: 64,
         request_timeout: Duration::from_secs(10),
         read_timeout: Duration::from_secs(10),
-        write_timeout: Duration::from_secs(10),
         dev_routes: false,
     }
 }
@@ -404,8 +403,8 @@ async fn access_log_has_message_route_and_uri() {
     assert!(entry.get("ip").is_none(), "{entry}");
 }
 
-/// Тело больше лимита axum (2 MiB) даёт 413 и через полный стек слоёв роутера, где тело
-/// обёрнуто слоем дедлайна чтения (`RequestBodyDeadlineLayer`).
+/// Тело больше `MAX_BODY_BYTES` (64 KiB) даёт 413 и через полный стек слоёв роутера,
+/// где тело обёрнуто слоем дедлайна чтения (`RequestBodyDeadlineLayer`).
 #[tokio::test]
 async fn oversized_body_returns_413_through_router_layers() {
     let usecase = TestUseCase {
@@ -416,7 +415,10 @@ async fn oversized_body_returns_413_through_router_layers() {
     let pool = unreachable_pool();
     let ready_pool = readiness_pool(&pool, Duration::from_secs(1));
     let router = build_router(usecase, pool, ready_pool, metrics_handle(), &settings());
-    let body = format!(r#"{{"name":"{}"}}"#, "x".repeat(3 * 1024 * 1024));
+    let body = format!(
+        r#"{{"name":"{}"}}"#,
+        "x".repeat(app::router::MAX_BODY_BYTES + 1024)
+    );
     let req = axum::http::Request::post("/user")
         .header(CONTENT_TYPE, "application/json")
         .body(Body::from(body))
@@ -604,4 +606,129 @@ async fn docs_are_served() {
     assert!(spec["openapi"].is_string(), "{spec}");
 
     assert_eq!(server.get("/docs").await.status(), StatusCode::OK);
+}
+
+/// API-ответы сохраняют `Content-Length` (без принудительного chunked-кодирования).
+#[tokio::test]
+async fn content_length_is_preserved() {
+    let server = Server::start(Mode::Block, settings()).await;
+
+    let resp = server.get("/user/abc").await;
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        resp.headers().contains_key(reqwest::header::CONTENT_LENGTH),
+        "headers: {:?}",
+        resp.headers()
+    );
+    assert!(
+        !resp
+            .headers()
+            .contains_key(reqwest::header::TRANSFER_ENCODING),
+        "headers: {:?}",
+        resp.headers()
+    );
+}
+
+/// Медленное тело запроса, превысившее `HTTP_READ_TIMEOUT`, получает 408 problem+json
+/// без утечки внутренних текстов hyper/tower.
+#[tokio::test]
+async fn slow_request_body_returns_408() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let server = Server::start(
+        Mode::Block,
+        RouterSettings {
+            read_timeout: Duration::from_millis(150),
+            ..settings()
+        },
+    )
+    .await;
+    let addr = server.base.strip_prefix("http://").unwrap();
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            b"POST /user HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"name\":\"",
+        )
+        .await
+        .unwrap();
+
+    let mut raw = Vec::new();
+    let mut buf = [0_u8; 1024];
+    let deadline = Instant::now() + WAIT;
+    while !raw.windows(4).any(|w| w == b"\r\n\r\n")
+        || !String::from_utf8_lossy(&raw).contains("request body timed out")
+    {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for 408: {}",
+            String::from_utf8_lossy(&raw)
+        );
+        let n = tokio::time::timeout(remaining, stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+    }
+
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.starts_with("HTTP/1.1 408"), "{text}");
+    assert!(
+        text.to_lowercase().contains("application/problem+json"),
+        "{text}"
+    );
+    assert!(text.contains("request body timed out"), "{text}");
+}
+
+/// Если кэшированный сокет `readiness_pool` оборвался (перезапуск БД/тайм-аут прокси),
+/// `test_before_acquire(true)` прозрачно заменяет его и `/readyz` отвечает 200.
+#[sqlx::test(migrations = false)]
+async fn readyz_recovers_after_terminated_backend_connection(db: PgPool) {
+    let ready = readiness_pool(&db, Duration::from_secs(1));
+    let server = Server::start_with_pools(Mode::Block, db.clone(), ready.clone(), settings()).await;
+
+    // Первый запрос прогревает единственное соединение в `readiness_pool`.
+    assert_eq!(server.get("/readyz").await.status(), StatusCode::OK);
+
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&ready)
+        .await
+        .unwrap();
+    // Ждём возврата соединения в idle-очередь, чтобы убить именно кэшированный сокет.
+    let deadline = Instant::now() + WAIT;
+    while ready.num_idle() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "ready connection never returned to idle"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 2-аргументная форма ждёт завершения backend-процесса (до 5000 ms).
+    let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 5000)")
+        .bind(pid)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(terminated);
+
+    let resp = server.get("/readyz").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.text().await.unwrap(), "OK");
+
+    let new_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&ready)
+        .await
+        .unwrap();
+    assert_ne!(
+        new_pid, pid,
+        "readiness_pool must have replaced the dead backend"
+    );
+
+    db.close().await;
+    ready.close().await;
 }

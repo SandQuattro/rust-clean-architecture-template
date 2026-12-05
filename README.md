@@ -69,7 +69,7 @@ load-test/           нагрузочные сценарии k6
 Служебные маршруты: `/livez`, `/readyz` (отдельный 1-connection пул, не зависит от перегрузки пула API), `/metrics`, `/`, а в `ENV_NAME=dev` — `/debug/pprof/heap` и `/debug/pprof/profile`.
 
 **Перегрузка и таймауты:**
-- Слои API: `catch-panic (500)` → `OTel span` → `metrics + access log` → `LoadShed + GlobalConcurrencyLimit (HTTP_MAX_CONCURRENCY)` → `HTTP_REQUEST_TIMEOUT (503)` → таймауты тела. Пробы, `/metrics` и dev-маршруты не попадают под лимит.
+- Слои API: `catch-panic (500)` → `OTel span` (без `/livez`, `/readyz`, `/metrics`) → `metrics + access log` → `LoadShed + GlobalConcurrencyLimit (HTTP_MAX_CONCURRENCY)` → `HTTP_REQUEST_TIMEOUT (503)` → таймаут чтения тела (`408`) и лимит тела `64 KiB` (`413`). Пробы, `/metrics` и dev-маршруты не попадают под лимит.
 - `statement_timeout` соединений пула API равен `HTTP_REQUEST_TIMEOUT` — отменённый клиентский запрос не держит слот БД и блокировки строк бесконечно.
 - Graceful shutdown по `SIGINT`/`SIGTERM` укладывается в единый дедлайн `HTTP_SHUTDOWN_TIMEOUT` (дренаж соединений → закрытие пулов → сброс трейсов).
 
@@ -107,12 +107,12 @@ make k8s-deploy         # деплой в Minikube (создаёт Secret из D
 | `APP_NAME` | пусто | `clean_architecture_template` | имя сервиса (`service.name`) |
 | `ENV_NAME` | `dev` | `prod` | `prod`: JSON-логи; `dev`: включает `/debug/pprof/*` |
 | `DEBUG` | `false` | `false` | уровень `DEBUG` и логирование SQL |
-| `LOG_LEVEL` | `INFO` | `DEBUG` | уровень логов (не отключает OTel-спаны) |
+| `LOG_LEVEL` | `INFO` | `INFO` | уровень логов (не отключает OTel-спаны) |
 | `TRACING_URL` | пусто | `jaeger:4317` | OTLP gRPC; пустое значение отключает экспорт |
 | `HTTP_PORT` | `8000` | `8000` | порт HTTP |
 | `HTTP_MAX_CONCURRENCY` | `256` | | общий лимит одновременных API-запросов (`503` сверх лимита) |
 | `HTTP_REQUEST_TIMEOUT` | `30s` | | таймаут API-запроса и `statement_timeout` БД |
-| `HTTP_READ_TIMEOUT` / `HTTP_WRITE_TIMEOUT` | `10s` / `10s` | | таймауты чтения (заголовки + тело) / записи фрагментов |
+| `HTTP_READ_TIMEOUT` / `HTTP_WRITE_TIMEOUT` | `10s` / `10s` | | таймауты чтения (заголовки + тело) / прогресса записи в сокет |
 | `HTTP_IDLE_TIMEOUT` / `HTTP_SHUTDOWN_TIMEOUT` | `60s` / `10s` | | простой keep-alive / дедлайн остановки |
 | `DB_HOST` / `DB_PORT` | пусто / `0` | `postgres` / `5432` | адрес БД (поддерживает `host:port` в `DB_HOST`) |
 | `DB_USER` / `DB_NAME` | пусто | `postgres` / `demo` | пользователь и имя БД |

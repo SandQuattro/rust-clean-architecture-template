@@ -329,3 +329,34 @@ async fn migrations_ignore_api_statement_timeout(db: PgPool) {
         .expect("slow migration must not be cancelled");
     pool.close().await;
 }
+
+/// IPv6 DSN (`@[::1]:port`) проходит через `connect_options` со снятием квадратных скобок
+/// и реально достигает TCP-стека IPv6 (`ConnectionRefused`, а не DNS-ошибка `EAI_NONAME`).
+#[tokio::test]
+async fn ipv6_connect_options_reaches_tcp_stack() {
+    use sqlx::Connection;
+
+    // Занимаем свободный порт на `[::1]` и сразу закрываем, чтобы получить гарантированно закрытый порт.
+    let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+        // Окружение без IPv6 loopback — проверяем хотя бы снятие скобок.
+        let opts = connect_options("postgres://u@[::1]:5432/db", false).unwrap();
+        assert_eq!(opts.get_host(), "::1");
+        return;
+    };
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let opts = connect_options(&format!("postgres://u@[::1]:{port}/db"), false).unwrap();
+    assert_eq!(opts.get_host(), "::1");
+    let err = PgConnection::connect_with(&opts).await.unwrap_err();
+    match &err {
+        sqlx::Error::Io(io_err) => {
+            assert_eq!(
+                io_err.kind(),
+                std::io::ErrorKind::ConnectionRefused,
+                "expected IPv6 ConnectionRefused, got {io_err:?}"
+            );
+        }
+        other => panic!("expected IO ConnectionRefused on [::1], got {other:?}"),
+    }
+}

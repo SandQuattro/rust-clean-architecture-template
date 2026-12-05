@@ -24,7 +24,7 @@ pub(crate) async fn livez() -> &'static str {
 /// `/readyz`: соединение из пула проверки готовности (`database::readiness_pool`)
 /// отвечает на ping за [`READY_TIMEOUT`], иначе 503.
 pub(crate) async fn readyz(State(pool): State<PgPool>) -> Response {
-    match crate::database::ping_once(&pool, READY_TIMEOUT).await {
+    match crate::database::check_readiness(&pool, READY_TIMEOUT).await {
         Ok(()) => "OK".into_response(),
         Err(err) => {
             tracing::warn!(error = %err, timeout = ?READY_TIMEOUT, "readiness check failed");

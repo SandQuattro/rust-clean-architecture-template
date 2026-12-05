@@ -42,11 +42,24 @@ pub struct UsersWithOrdersResponse {
     pub users: Vec<UserOrdersDto>,
 }
 
+/// Запрещает NUL-байт в строковых полях: PostgreSQL отклоняет `0x00` в `TEXT`/`VARCHAR` (22021).
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "garde custom validator signature requires &()"
+)]
+fn no_nul(value: &str, (): &()) -> garde::Result {
+    if value.contains('\0') {
+        Err(garde::Error::new("must not contain NUL bytes"))
+    } else {
+        Ok(())
+    }
+}
+
 #[derive(Debug, Deserialize, Validate, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UserBody {
-    /// User name
-    #[garde(length(chars, min = 1, max = 255))]
+    /// User name (1-255 characters, must not contain NUL bytes)
+    #[garde(length(chars, min = 1, max = 255), custom(no_nul))]
     pub name: String,
 }
 

@@ -2,13 +2,14 @@
 //!
 //! Слои (снаружи внутрь):
 //! 1. перехват паники → 500 problem+json;
-//! 2. серверный OTel-спан с W3C `traceparent`;
+//! 2. серверный OTel-спан с W3C `traceparent` (исключая `/livez`, `/readyz`, `/metrics`);
 //! 3. HTTP-метрики и access-лог — снаружи от load shed, чтобы отказы 503 были видны;
-//! 4. перевод ошибок слоёв 5–8 в problem+json;
+//! 4. перевод ошибок слоёв 5–7 в problem+json;
 //! 5. load shed: лимит занят → немедленный 503, без очереди;
 //! 6. общий для всего API лимит одновременных запросов;
-//! 7. тайм-аут обработки запроса;
-//! 8. тайм-ауты тела запроса и ответа.
+//! 7. тайм-аут обработки запроса (`HTTP_REQUEST_TIMEOUT`);
+//! 8. тайм-аут чтения тела (`HTTP_READ_TIMEOUT` → 408) и лимит тела `MAX_BODY_BYTES` (413),
+//!    обрабатываются в `ValidJson`; запись в сокет ограничивает `server.rs`.
 //!
 //! Слои 4–8 действуют только на API (включая `/openapi.json` и `/docs`); пробы,
 //! `/metrics` и dev-маршруты подключаются после них и под лимит не попадают.
@@ -19,7 +20,7 @@ use std::time::Duration;
 use adapter_http::problem::Problem;
 use adapter_http::usecase::UserUseCase;
 use axum::error_handling::HandleErrorLayer;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -34,9 +35,13 @@ use tower::load_shed::error::Overloaded;
 use tower::timeout::TimeoutLayer;
 use tower::timeout::error::Elapsed;
 use tower_http::catch_panic::CatchPanicLayer;
-use tower_http::timeout::{RequestBodyDeadlineLayer, ResponseBodyTimeoutLayer};
+use tower_http::timeout::RequestBodyDeadlineLayer;
 
 use crate::{http_metrics, probes, profiling, telemetry};
+
+/// Предел размера тела API-запроса: при `HTTP_MAX_CONCURRENCY = 256` худший случай
+/// буферизации (`256 * 64 KiB = 16 MiB`) с запасом укладывается в лимит контейнера 256 MiB.
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
 
 /// Параметры роутера; `app` заполняет их из конфигурации.
 #[derive(Debug, Clone)]
@@ -47,8 +52,6 @@ pub struct RouterSettings {
     pub request_timeout: Duration,
     /// Предел на чтение всего тела запроса (`HTTP_READ_TIMEOUT`).
     pub read_timeout: Duration,
-    /// Предел паузы между фрагментами тела ответа (`HTTP_WRITE_TIMEOUT`).
-    pub write_timeout: Duration,
     /// Подключить dev-маршруты (`/debug/pprof/heap`, `/debug/pprof/profile`).
     pub dev_routes: bool,
 }
@@ -75,7 +78,7 @@ pub fn build_router<U: UserUseCase>(
             .layer(GlobalConcurrencyLimitLayer::new(settings.max_concurrency))
             .layer(TimeoutLayer::new(settings.request_timeout))
             .layer(RequestBodyDeadlineLayer::new(settings.read_timeout))
-            .layer(ResponseBodyTimeoutLayer::new(settings.write_timeout)),
+            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
     );
 
     // Состояние передаётся через `with_state` отдельных маршрутов: API-запросы не
@@ -94,12 +97,15 @@ pub fn build_router<U: UserUseCase>(
     api.merge(service).layer(
         ServiceBuilder::new()
             .layer(CatchPanicLayer::custom(panic_response))
-            .layer(OtelAxumLayer::default())
+            .layer(
+                OtelAxumLayer::default()
+                    .filter(|path| !matches!(path, "/livez" | "/readyz" | "/metrics")),
+            )
             .layer(middleware::from_fn(http_metrics::track)),
     )
 }
 
-/// Ошибки слоёв 5–8 → problem+json. Тексты общие: внутренние детали клиенту не уходят.
+/// Ошибки слоёв 5–7 → problem+json. Тексты общие: внутренние детали клиенту не уходят.
 async fn handle_middleware_error(err: BoxError) -> Problem {
     if err.is::<Overloaded>() {
         // Не логируется: при всплеске лог отказов сам стал бы нагрузкой; отказ виден

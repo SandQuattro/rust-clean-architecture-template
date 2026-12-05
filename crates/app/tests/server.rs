@@ -58,7 +58,8 @@ impl Server {
                     get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move {
                         peer.ip().to_string()
                     }),
-                );
+                )
+                .route("/big", get(|| async { vec![b'x'; 16 * 1024 * 1024] }));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let shutdown = CancellationToken::new();
@@ -149,6 +150,7 @@ async fn slow_headers_are_cut() {
     let server = Server::start(
         ServerTimeouts {
             header_read: Duration::from_millis(200),
+            write: LONG,
             idle: LONG,
             shutdown: LONG,
         },
@@ -166,6 +168,7 @@ async fn header_deadline_is_cumulative_under_byte_drip() {
     let server = Server::start(
         ServerTimeouts {
             header_read: Duration::from_millis(300),
+            write: LONG,
             idle: LONG,
             shutdown: LONG,
         },
@@ -203,6 +206,7 @@ async fn idle_keepalive_is_closed() {
     let server = Server::start(
         ServerTimeouts {
             header_read: LONG,
+            write: LONG,
             idle: Duration::from_millis(200),
             shutdown: LONG,
         },
@@ -224,6 +228,7 @@ async fn header_timeout_restarts_after_idle_keepalive() {
     let server = Server::start(
         ServerTimeouts {
             header_read: Duration::from_millis(200),
+            write: LONG,
             idle: LONG,
             shutdown: LONG,
         },
@@ -247,6 +252,7 @@ async fn oversized_head_gets_431() {
     let server = Server::start(
         ServerTimeouts {
             header_read: Duration::from_secs(1),
+            write: LONG,
             idle: LONG,
             shutdown: LONG,
         },
@@ -276,6 +282,7 @@ async fn connect_info_carries_peer_address() {
     let server = Server::start(
         ServerTimeouts {
             header_read: LONG,
+            write: LONG,
             idle: LONG,
             shutdown: LONG,
         },
@@ -296,6 +303,7 @@ async fn shutdown_drains_inflight() {
     let server = Server::start(
         ServerTimeouts {
             header_read: LONG,
+            write: LONG,
             idle: LONG,
             shutdown: WAIT,
         },
@@ -330,6 +338,7 @@ async fn shutdown_closes_idle_keepalive_at_once() {
     let server = Server::start(
         ServerTimeouts {
             header_read: LONG,
+            write: LONG,
             idle: LONG,
             shutdown: LONG,
         },
@@ -361,6 +370,7 @@ async fn shutdown_closes_silent_connection_at_once() {
     let server = Server::start(
         ServerTimeouts {
             header_read: LONG,
+            write: LONG,
             idle: LONG,
             shutdown: LONG,
         },
@@ -391,6 +401,7 @@ async fn shutdown_respects_deadline() {
     let server = Server::start(
         ServerTimeouts {
             header_read: LONG,
+            write: LONG,
             idle: LONG,
             shutdown: Duration::from_millis(200),
         },
@@ -418,4 +429,94 @@ async fn shutdown_respects_deadline() {
         .expect("client must be released")
         .unwrap();
     assert!(response.is_err(), "{response:?}");
+}
+
+/// Медленный читатель большого ответа (>16 KiB) получает обрыв по `HTTP_WRITE_TIMEOUT`,
+/// пока соединение находится в фазе `Flushing`.
+#[tokio::test]
+async fn slow_reader_hits_write_timeout() {
+    let server = Server::start(
+        ServerTimeouts {
+            header_read: LONG,
+            write: Duration::from_millis(150),
+            idle: LONG,
+            shutdown: LONG,
+        },
+        Duration::ZERO,
+    )
+    .await;
+    let mut stream = TcpStream::connect(server.addr).await.unwrap();
+    let started = Instant::now();
+    stream
+        .write_all(b"GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+
+    // Клиент не читает: буфер сокета заполняется, `PhaseIo` прерывает запись по `write`.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    // После срабатывания тайм-аута сервер закрыл соединение, поэтому чтение завершается
+    // раньше полных 16 MiB (при `Ok` и при `Err` в `buf` накоплено меньше 16 MiB).
+    let mut buf = Vec::new();
+    let _read = tokio::time::timeout(WAIT, stream.read_to_end(&mut buf))
+        .await
+        .expect("server must close stalled writer");
+    let elapsed = started.elapsed();
+    assert!(
+        buf.len() < 16 * 1024 * 1024,
+        "server must abort before sending full 16 MiB ({} bytes read)",
+        buf.len()
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "aborted too late: {elapsed:?}"
+    );
+}
+
+/// Равномерное чтение большого ответа дольше `HTTP_IDLE_TIMEOUT` не обрывается таймером
+/// простоя: до завершения `poll_flush` соединение остаётся в фазе `Flushing`, а не `Idle`.
+#[tokio::test]
+async fn steady_response_drain_survives_short_idle_timeout() {
+    let server = Server::start(
+        ServerTimeouts {
+            header_read: LONG,
+            write: LONG,
+            idle: Duration::from_millis(150),
+            shutdown: LONG,
+        },
+        Duration::ZERO,
+    )
+    .await;
+    let mut stream = TcpStream::connect(server.addr).await.unwrap();
+    stream
+        .write_all(b"GET /big HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+
+    // Читаем кусками с паузами так, чтобы суммарная передача заняла >350 ms (> idle 150 ms).
+    let mut total = 0usize;
+    let mut chunk = vec![0_u8; 512 * 1024];
+    let started = Instant::now();
+    loop {
+        let n = tokio::time::timeout(WAIT, stream.read(&mut chunk))
+            .await
+            .expect("chunk read must not hang")
+            .expect("steady drain must not be reset by idle timeout");
+        if n == 0 {
+            break;
+        }
+        total += n;
+        if total < 16 * 1024 * 1024 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "drain finished too quickly to exercise idle timeout: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        total >= 16 * 1024 * 1024,
+        "expected full 16 MiB response + headers, got {total} bytes"
+    );
 }

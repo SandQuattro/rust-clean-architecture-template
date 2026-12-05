@@ -9,8 +9,9 @@
 //! | Фаза | Начало | Предел |
 //! |---|---|---|
 //! | `Head` | соединение принято или пришёл первый байт следующего запроса | `header_read` (`HTTP_READ_TIMEOUT`) |
-//! | `Busy` | заголовки разобраны, запрос передан роутеру | нет: тайм-ауты запроса и тела задаёт роутер |
-//! | `Idle` | ответ полностью передан hyper | `idle` (`HTTP_IDLE_TIMEOUT`) |
+//! | `Busy` | заголовки разобраны, запрос передан роутеру | тело запроса и обработка — роутер; запись/flush — `write` (`HTTP_WRITE_TIMEOUT`, прогресс) |
+//! | `Flushing` | тело ответа передано hyper, буфер дописывается в сокет | запись/flush — `write` (`HTTP_WRITE_TIMEOUT`, сбрасывается при каждом прогрессе) |
+//! | `Idle` | ответ полностью записан (`poll_flush` завершён) | `idle` (`HTTP_IDLE_TIMEOUT`) |
 //!
 //! Истечение предела закрывает соединение. По сигналу остановки сервер перестаёт принимать
 //! соединения, просит hyper закрыть каждое после текущего ответа и ждёт не дольше `shutdown`;
@@ -19,6 +20,7 @@
 //! соединение с недочитанными заголовками ждёт до своего предела `Head`, как `StateActive` в Go.
 
 use std::convert::Infallible;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
@@ -57,6 +59,8 @@ const MAX_BUF_SIZE: usize = 16 * 1024;
 pub struct ServerTimeouts {
     /// Предел чтения заголовков запроса (`HTTP_READ_TIMEOUT`).
     pub header_read: Duration,
+    /// Предел ожидания прогресса записи/flush в сокет (`HTTP_WRITE_TIMEOUT`).
+    pub write: Duration,
     /// Предел простоя keep-alive между запросами (`HTTP_IDLE_TIMEOUT`).
     pub idle: Duration,
     /// Предел ожидания текущих запросов при остановке (`HTTP_SHUTDOWN_TIMEOUT`).
@@ -167,6 +171,7 @@ fn is_client_abort(err: &io::Error) -> bool {
 enum Phase {
     Head,
     Busy,
+    Flushing,
     Idle,
 }
 
@@ -174,7 +179,7 @@ impl Phase {
     fn limit(self, timeouts: ServerTimeouts) -> Option<Duration> {
         match self {
             Self::Head => Some(timeouts.header_read),
-            Self::Busy => None,
+            Self::Busy | Self::Flushing => None,
             Self::Idle => Some(timeouts.idle),
         }
     }
@@ -194,6 +199,9 @@ async fn serve_connection(
     let io = TokioIo::new(PhaseIo {
         stream,
         phase: phase_tx.clone(),
+        write_timeout: timeouts.write,
+        write_deadline: Box::pin(tokio::time::sleep(Duration::ZERO)),
+        write_armed: false,
     });
     let service = service_fn(move |mut req: Request<Incoming>| {
         req.extensions_mut().insert(ConnectInfo(peer));
@@ -247,10 +255,44 @@ async fn serve_connection(
 }
 
 /// Сокет соединения: первый прочитанный байт следующего запроса переводит фазу
-/// `Idle` в `Head`.
+/// `Idle` в `Head`, а запись/flush ограничены `write_timeout` при отсутствии прогресса.
 struct PhaseIo {
     stream: TcpStream,
     phase: watch::Sender<Phase>,
+    write_timeout: Duration,
+    write_deadline: Pin<Box<tokio::time::Sleep>>,
+    write_armed: bool,
+}
+
+impl PhaseIo {
+    fn handle_write_poll<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        poll: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        match poll {
+            Poll::Ready(res) => {
+                self.write_armed = false;
+                Poll::Ready(res)
+            }
+            Poll::Pending => {
+                if !self.write_armed
+                    && let Some(at) = Instant::now().checked_add(self.write_timeout)
+                {
+                    self.write_deadline.as_mut().reset(at);
+                    self.write_armed = true;
+                }
+                if self.write_armed && self.write_deadline.as_mut().poll(cx).is_ready() {
+                    self.write_armed = false;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "write timeout",
+                    )));
+                }
+                Poll::Pending
+            }
+        }
+    }
 }
 
 impl AsyncRead for PhaseIo {
@@ -281,7 +323,9 @@ impl AsyncWrite for PhaseIo {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.stream).poll_write(cx, buf);
+        this.handle_write_poll(cx, poll)
     }
 
     fn poll_write_vectored(
@@ -289,7 +333,9 @@ impl AsyncWrite for PhaseIo {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().stream).poll_write_vectored(cx, bufs)
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.stream).poll_write_vectored(cx, bufs);
+        this.handle_write_poll(cx, poll)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -297,7 +343,19 @@ impl AsyncWrite for PhaseIo {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.stream).poll_flush(cx);
+        let res = this.handle_write_poll(cx, poll);
+        if matches!(res, Poll::Ready(Ok(()))) {
+            this.phase.send_if_modified(|phase| {
+                let flushing = *phase == Phase::Flushing;
+                if flushing {
+                    *phase = Phase::Idle;
+                }
+                flushing
+            });
+        }
+        res
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -305,7 +363,8 @@ impl AsyncWrite for PhaseIo {
     }
 }
 
-/// Пока значение живо, соединение в фазе `Busy`; удаление переводит его в `Idle`.
+/// Пока значение живо, соединение в фазе `Busy`; удаление переводит его в `Flushing`
+/// (переход в `Idle` происходит в `PhaseIo::poll_flush` после полной записи буфера в сокет).
 struct Busy(watch::Sender<Phase>);
 
 impl Busy {
@@ -317,7 +376,7 @@ impl Busy {
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        self.0.send_replace(Phase::Idle);
+        self.0.send_replace(Phase::Flushing);
     }
 }
 

@@ -69,9 +69,10 @@ fn page_offset(cmd: &FindAllUsers) -> Result<i64> {
     Ok((cmd.page - 1).saturating_mul(cmd.size))
 }
 
-/// `String` уже гарантирует UTF-8, остаётся проверить непустоту.
+/// `String` уже гарантирует UTF-8; дополнительно проверяем непустоту и отсутствие NUL-байта
+/// (PostgreSQL `VARCHAR`/`TEXT` отклоняет `\0` с SQLSTATE 22021).
 fn validate_user_name(name: &str) -> Result<()> {
-    if name.is_empty() {
+    if name.is_empty() || name.contains('\0') {
         return Err(Error::InvalidUserName);
     }
     Ok(())

@@ -90,7 +90,6 @@ impl App {
                 max_concurrency: cfg.http.max_concurrency,
                 request_timeout: cfg.http.request_timeout,
                 read_timeout: cfg.http.read_timeout,
-                write_timeout: cfg.http.write_timeout,
                 dev_routes: cfg.app.is_dev(),
             },
         );
@@ -101,6 +100,7 @@ impl App {
             listener,
             timeouts: ServerTimeouts {
                 header_read: cfg.http.read_timeout,
+                write: cfg.http.write_timeout,
                 idle: cfg.http.idle_timeout,
                 shutdown: cfg.http.shutdown_timeout,
             },

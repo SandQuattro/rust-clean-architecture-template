@@ -120,6 +120,21 @@ async fn create_user_rejects_empty_name() {
 }
 
 #[tokio::test]
+async fn create_user_rejects_nul_byte_in_name() {
+    let mut repo = MockUserRepository::new();
+    repo.expect_insert_user().never();
+    let svc = UserService::new(repo);
+
+    let res = svc
+        .create_user(CreateUser {
+            name: "alice\0bob".to_owned(),
+        })
+        .await;
+
+    assert!(matches!(res, Err(Error::InvalidUserName)));
+}
+
+#[tokio::test]
 async fn create_user_passes_name() {
     let mut repo = MockUserRepository::new();
     repo.expect_insert_user()

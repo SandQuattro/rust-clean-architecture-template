@@ -30,22 +30,49 @@ pub(crate) struct CpuProfileQuery {
     frequency: Option<i32>,
 }
 
+/// Верхний предел ожидания дампа и символизации профиля кучи.
+#[cfg(target_os = "linux")]
+const HEAP_PROFILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[cfg(target_os = "linux")]
 pub(crate) async fn heap_profile() -> Response {
+    use std::sync::Arc;
+
     use axum::http::header;
 
     let Some(ctl) = jemalloc_pprof::PROF_CTL.as_ref() else {
         return inactive();
     };
-    let mut ctl = ctl.lock().await;
+    let Ok(mut ctl) = Arc::clone(ctl).try_lock_owned() else {
+        return Problem::new(
+            StatusCode::CONFLICT,
+            "heap profiling is already in progress",
+        )
+        .into_response();
+    };
     if !ctl.activated() {
         return inactive();
     }
-    match ctl.dump_pprof() {
-        Ok(pprof) => ([(header::CONTENT_TYPE, "application/octet-stream")], pprof).into_response(),
-        Err(err) => {
+    match tokio::time::timeout(
+        HEAP_PROFILE_TIMEOUT,
+        tokio::task::spawn_blocking(move || ctl.dump_pprof()),
+    )
+    .await
+    {
+        Ok(Ok(Ok(pprof))) => {
+            ([(header::CONTENT_TYPE, "application/octet-stream")], pprof).into_response()
+        }
+        Ok(Ok(Err(err))) => {
             tracing::error!(error = %format_args!("{err:#}"), "heap profile dump failed");
             Problem::internal().into_response()
+        }
+        Ok(Err(err)) => {
+            tracing::error!(error = %err, "heap profile blocking task failed");
+            Problem::internal().into_response()
+        }
+        Err(_) => {
+            tracing::error!(timeout = ?HEAP_PROFILE_TIMEOUT, "heap profile dump timed out");
+            Problem::unavailable().into_response()
         }
     }
 }
@@ -71,7 +98,7 @@ pub(crate) async fn heap_profile() -> Response {
 
 #[cfg(unix)]
 pub(crate) async fn cpu_profile(query: Result<Query<CpuProfileQuery>, QueryRejection>) -> Response {
-    use std::sync::LazyLock;
+    use std::sync::{Arc, LazyLock};
     use std::time::Duration;
 
     use axum::http::header;
@@ -79,7 +106,7 @@ pub(crate) async fn cpu_profile(query: Result<Query<CpuProfileQuery>, QueryRejec
     use tokio::sync::Mutex;
 
     // Одновременно процесс может вести только один сбор CPU-профиля.
-    static CPU_PROFILE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    static CPU_PROFILE_LOCK: LazyLock<Arc<Mutex<()>>> = LazyLock::new(|| Arc::new(Mutex::new(())));
 
     let Ok(Query(params)) = query else {
         return Problem::new(
@@ -107,7 +134,7 @@ pub(crate) async fn cpu_profile(query: Result<Query<CpuProfileQuery>, QueryRejec
         .into_response();
     }
 
-    let Ok(_in_progress) = CPU_PROFILE_LOCK.try_lock() else {
+    let Ok(in_progress) = Arc::clone(&*CPU_PROFILE_LOCK).try_lock_owned() else {
         return Problem::new(StatusCode::CONFLICT, "CPU profiling is already in progress")
             .into_response();
     };
@@ -126,9 +153,14 @@ pub(crate) async fn cpu_profile(query: Result<Query<CpuProfileQuery>, QueryRejec
 
     tokio::time::sleep(Duration::from_secs(seconds)).await;
 
+    // Блокировка освобождается только после завершения и удаления `guard`, даже при раннем `?`,
+    // панике или разрыве соединения клиентом (`guard` перепривязан после `_lock` → drop раньше).
     let encoded = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let _lock = in_progress;
+        let guard = guard;
         let report = guard.report().build().map_err(|err| err.to_string())?;
         let profile = report.pprof().map_err(|err| err.to_string())?;
+        drop(guard);
         profile.write_to_bytes().map_err(|err| err.to_string())
     })
     .await;

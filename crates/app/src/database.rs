@@ -65,9 +65,18 @@ pub fn connect_options(dsn: &str, log_statements: bool) -> Result<PgConnectOptio
     } else {
         LevelFilter::Off
     };
-    Ok(PgConnectOptions::from_str(dsn)
-        .map_err(DatabaseError::InvalidDsn)?
-        .log_statements(level))
+    let mut opts = PgConnectOptions::from_str(dsn).map_err(DatabaseError::InvalidDsn)?;
+    // sqlx-postgres сохраняет скобки IPv6 из URL (`[::1]`), но `TcpStream::connect` ожидает
+    // голый IPv6-адрес (`::1`), иначе падает с `EAI_NONAME`.
+    if let Some(unbracketed) = opts
+        .get_host()
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+    {
+        let host = unbracketed.to_owned();
+        opts = opts.host(&host);
+    }
+    Ok(opts.log_statements(level))
 }
 
 /// Создаёт пул API и ждёт доступности БД: до `connect_attempts` попыток, между
@@ -77,7 +86,34 @@ pub async fn connect(
     settings: &PoolSettings,
     shutdown: &CancellationToken,
 ) -> Result<PgPool, DatabaseError> {
-    let pool = PgPoolOptions::new()
+    let mut attempts_left = settings.connect_attempts;
+    loop {
+        let failure = tokio::select! {
+            () = shutdown.cancelled() => return Err(DatabaseError::Cancelled),
+            res = probe_connect(options, settings.connect_timeout) => match res {
+                Ok(()) => break,
+                Err(err) => err,
+            },
+        };
+
+        attempts_left = attempts_left.saturating_sub(1);
+        debug!(attempts_left, error = %failure, "database is not ready, retrying");
+        if attempts_left == 0 {
+            return Err(DatabaseError::Unreachable {
+                attempts: settings.connect_attempts,
+                source: failure,
+            });
+        }
+
+        tokio::select! {
+            () = shutdown.cancelled() => return Err(DatabaseError::Cancelled),
+            () = tokio::time::sleep(settings.connect_timeout) => {}
+        }
+    }
+
+    // Пул создаётся только после успешной проверки доступности, чтобы при отказе или
+    // отмене старта не оставалась фоновая задача `idle_reaper` sqlx.
+    Ok(PgPoolOptions::new()
         .max_connections(settings.max_connections)
         .min_connections(settings.min_connections)
         .acquire_timeout(settings.acquire_timeout)
@@ -100,32 +136,7 @@ pub async fn connect(
                 }
             })
         })
-        .connect_lazy_with(with_statement_timeout(options, settings.statement_timeout));
-
-    let mut attempts_left = settings.connect_attempts;
-    loop {
-        let failure = tokio::select! {
-            () = shutdown.cancelled() => return Err(DatabaseError::Cancelled),
-            res = ping_once(&pool, settings.connect_timeout) => match res {
-                Ok(()) => return Ok(pool),
-                Err(err) => err,
-            },
-        };
-
-        attempts_left = attempts_left.saturating_sub(1);
-        debug!(attempts_left, error = %failure, "database is not ready, retrying");
-        if attempts_left == 0 {
-            return Err(DatabaseError::Unreachable {
-                attempts: settings.connect_attempts,
-                source: failure,
-            });
-        }
-
-        tokio::select! {
-            () = shutdown.cancelled() => return Err(DatabaseError::Cancelled),
-            () = tokio::time::sleep(settings.connect_timeout) => {}
-        }
-    }
+        .connect_lazy_with(with_statement_timeout(options, settings.statement_timeout)))
 }
 
 /// Параметры соединений пула API: `options` и `statement_timeout`.
@@ -146,26 +157,38 @@ fn with_statement_timeout(options: &PgConnectOptions, timeout: Duration) -> PgCo
 ///
 /// Проба не стоит в очереди пула API: при всплеске все его соединения заняты, и общая
 /// очередь давала бы 503 доступной БД, выводя из балансировки все реплики сразу. Пул
-/// ленивый (старт его не ждёт); `acquire_timeout` — предел пробы. Перед выдачей соединение
-/// не проверяется: проба сама отправляет ping.
+/// ленивый (старт его не ждёт); `test_before_acquire(true)` пингует кэшированный сокет
+/// перед выдачей и прозрачно переподключается, если БД перезапустилась или сокет оборвался.
 pub fn readiness_pool(api: &PgPool, acquire_timeout: Duration) -> PgPool {
     PgPoolOptions::new()
         .max_connections(1)
         .min_connections(0)
         .acquire_timeout(acquire_timeout)
-        .test_before_acquire(false)
+        .test_before_acquire(true)
         .connect_lazy_with((*api.connect_options()).clone())
 }
 
-/// Одна попытка: соединение из пула и ping, ограниченные `limit`.
-pub(crate) async fn ping_once(pool: &PgPool, limit: Duration) -> Result<(), sqlx::Error> {
+/// Прямая проверка доступности БД на старте с пределом `limit` (`PG_POOL_CONN_TIMEOUT`),
+/// не ограниченная `acquire_timeout` пула API.
+async fn probe_connect(options: &PgConnectOptions, limit: Duration) -> Result<(), sqlx::Error> {
     let attempt = async {
-        let mut conn = pool.acquire().await?;
-        sqlx::Connection::ping(&mut *conn).await
+        let mut conn = PgConnection::connect_with(options).await?;
+        let ping = conn.ping().await;
+        let _ = conn.close().await;
+        ping
     };
     tokio::time::timeout(limit, attempt)
         .await
-        .unwrap_or(Err(sqlx::Error::PoolTimedOut))
+        .unwrap_or_else(|_| Err(sqlx::Error::Io(io::ErrorKind::TimedOut.into())))
+}
+
+/// Проверка готовности через `readiness_pool` (`test_before_acquire(true)` уже пингует
+/// кэшированное соединение и заменяет оборванное новым).
+pub(crate) async fn check_readiness(pool: &PgPool, limit: Duration) -> Result<(), sqlx::Error> {
+    let _conn = tokio::time::timeout(limit, pool.acquire())
+        .await
+        .unwrap_or(Err(sqlx::Error::PoolTimedOut))?;
+    Ok(())
 }
 
 /// Применяет миграции из каталога `dir` на отдельном соединении с параметрами `options`,

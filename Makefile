@@ -58,9 +58,9 @@ $(CARGO_LLVM_COV):
 	cargo install --locked --root ./bin cargo-llvm-cov@0.9.1
 
 test-coverage: export DATABASE_URL ?= $(TEST_DATABASE_URL)
-test-coverage: $(CARGO_LLVM_COV) ## Покрытие юнит-тестами (без integration-tests), HTML-отчёт target/llvm-cov/html
+test-coverage: $(CARGO_LLVM_COV) ## Покрытие юнит-тестами (без integration-tests), HTML-отчёт target/llvm-cov/html (OPEN=1 открыть в браузере)
 	rustup component add llvm-tools-preview
-	PATH="$(CURDIR)/bin/bin:$$PATH" cargo llvm-cov --workspace --exclude integration-tests --open
+	PATH="$(CURDIR)/bin/bin:$$PATH" cargo llvm-cov --workspace --exclude integration-tests --html $(if $(OPEN),--open,)
 
 $(CARGO_SQLX):
 	cargo install --locked --root ./bin sqlx-cli@0.9.0 --no-default-features --features rustls,postgres
@@ -99,6 +99,10 @@ docker: ## Запустить приложение в docker-контейнер�
 	docker run --rm \
 		--name rust-template \
 		--network host \
+		-e DB_HOST=$(DB_HOST) \
+		-e DB_PORT=$(DB_PORT) \
+		-e DB_USER=$(DB_USER) \
+		-e DB_NAME=$(DB_NAME) \
 		-e DB_PASSWORD \
 		rust-template
 
@@ -114,10 +118,11 @@ new-migration: $(CARGO_SQLX) ## Создать SQL-миграцию: make new-mi
 	PATH="$(CURDIR)/bin/bin:$$PATH" cargo sqlx migrate add -r --source migrations $(name)
 
 migrations-status: $(CARGO_SQLX) ## Статус миграций в локальной БД docker compose (порт 5435)
-	PATH="$(CURDIR)/bin/bin:$$PATH" DATABASE_URL="postgres://$(DB_USER):$(DB_PASSWORD)@$(DB_HOST):$(DB_PORT)/$(DB_NAME)" cargo sqlx migrate info --source migrations
+	@test -n "$$DB_PASSWORD" || { echo "DB_PASSWORD is not set" >&2; exit 1; }
+	PATH="$(CURDIR)/bin/bin:$$PATH" PGPASSWORD="$$DB_PASSWORD" DATABASE_URL="postgres://$(DB_USER)@$(DB_HOST):$(DB_PORT)/$(DB_NAME)" cargo sqlx migrate info --source migrations
 
 test-integration: ## Интеграционные тесты в docker compose
-	ENV_NAME=dev APP_VERSION=$(VERSION) $(COMPOSE) up --build --exit-code-from integration-tests integration-tests
+	ENV_NAME=dev APP_VERSION=$(VERSION) $(COMPOSE) --profile test up --build --exit-code-from integration-tests integration-tests
 
 load: ## Нагрузочный k6-сценарий: make load [BASE_URL=http://localhost:9001] [TARGET=rust|go]
 	@mkdir -p k6-results
@@ -143,7 +148,8 @@ k8s-deploy: ## Задеплоить приложение в Minikube (нужен
 	eval $$(minikube docker-env) && \
 	docker build --build-arg APP_VERSION=$(VERSION) -t rust-clean-arch-template:latest . && \
 	printf '%s' "$$DB_PASSWORD" | kubectl create secret generic app-secrets --from-file=DB_PASSWORD=/dev/stdin --dry-run=client -o yaml | kubectl apply -f - && \
-	kubectl apply -f k8s.yaml
+	kubectl apply -f k8s.yaml && \
+	kubectl rollout restart deployment/clean-arch-template
 
 k8s-delete: ## Удалить приложение из Minikube
 	kubectl delete -f k8s.yaml

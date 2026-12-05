@@ -3,12 +3,15 @@ kind: ConfigMap
 metadata:
   name: app-config
 data:
+  # Для Minikube на Linux с docker-драйвером используйте `host.minikube.internal` вместо `host.docker.internal`.
   DB_HOST: "host.docker.internal"
-  DB_PORT: "5433"
+  DB_PORT: "5435"
   DB_USER: "postgres"
   DB_NAME: "demo"
   APP_NAME: "clean-arch-template"
+  ENV_NAME: "prod"
   HTTP_PORT: "9000"
+  TRACING_URL: ""
 ---
 # Secret app-secrets (ключ DB_PASSWORD) в репозитории не хранится. Для Minikube его создаёт
 # `make k8s-deploy` из переменной окружения DB_PASSWORD; в проде используйте External Secrets,
@@ -27,6 +30,12 @@ spec:
       labels:
         app: clean-arch-template
     spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 20
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       containers:
       - name: clean-arch-template
         image: rust-clean-arch-template:latest
@@ -38,6 +47,52 @@ spec:
             name: app-config
         - secretRef:
             name: app-secrets
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "64Mi"
+          limits:
+            cpu: "500m"
+            memory: "256Mi"
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        # Startup probe даёт запас до 120 с на попытки подключения к БД и миграции до старта livenessProbe.
+        startupProbe:
+          httpGet:
+            path: /livez
+            port: 9000
+          periodSeconds: 2
+          timeoutSeconds: 2
+          failureThreshold: 60
+        livenessProbe:
+          httpGet:
+            path: /livez
+            port: 9000
+          periodSeconds: 10
+          timeoutSeconds: 2
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 9000
+          periodSeconds: 5
+          timeoutSeconds: 2
+        # Native preStop sleep не требует `/bin/sh` в distroless (Kubernetes >= 1.30).
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: 3
+        # Записываемый `/tmp` при `readOnlyRootFilesystem: true` (нужен, например, для `jemalloc_pprof` в dev).
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 64Mi
 ---
 apiVersion: v1
 kind: Service

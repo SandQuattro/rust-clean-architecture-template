@@ -151,3 +151,19 @@ async fn valid_path_masks_internal_rejection() {
     assert_eq!(rej.status, 500);
     assert_eq!(rej.detail, "internal server error");
 }
+
+#[tokio::test]
+async fn valid_json_rejects_nul_byte_in_user_name() {
+    use axum::extract::FromRequest;
+
+    let req = Request::post("/user")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"name":"alice\u0000bob"}"#))
+        .unwrap();
+    let Err(rej) = ValidJson::<crate::dto::UserBody>::from_request(req, &()).await else {
+        panic!("expected 422 rejection for NUL byte in name");
+    };
+    assert_eq!(rej.status, 422);
+    assert_eq!(rej.errors.len(), 1);
+    assert_eq!(rej.errors[0].location, "body.name");
+}

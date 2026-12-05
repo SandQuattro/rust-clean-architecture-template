@@ -114,16 +114,21 @@ impl fmt::Debug for DbConfig {
 }
 
 impl DbConfig {
-    /// Единственный источник строки подключения (пул и мигратор). Пользователь и пароль
-    /// кодируются: сгенерированный секрет может содержать `@ / ? # % :`.
+    /// Единственный источник строки подключения (пул и мигратор). Пользователь, пароль и имя БД
+    /// кодируются, IPv6-хост берётся в квадратные скобки (RFC 3986).
     pub fn dsn(&self) -> String {
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
         format!(
             "postgres://{}:{}@{}:{}/{}?sslmode={}",
             encode_userinfo(&self.user),
             encode_userinfo(&self.password),
-            self.host,
+            host,
             self.port,
-            self.name,
+            encode_userinfo(&self.name),
             self.sslmode
         )
     }
@@ -264,6 +269,21 @@ pub fn load_from<S: std::hash::BuildHasher>(
     let raw = Reader(builder.build()?);
 
     let (host, host_port) = split_host(raw.string("DB_HOST")?)?;
+    let pool_max = pool_max(parse_value("PG_POOL_MAX", &raw.required("PG_POOL_MAX")?)?)?;
+    let pool_min: u32 = raw.parse("PG_POOL_MIN")?;
+    if pool_min > pool_max {
+        return Err(ConfigError::Invalid {
+            env: "PG_POOL_MIN",
+            reason: format!("must not exceed PG_POOL_MAX ({pool_max})"),
+        });
+    }
+    let environment = raw.string("ENV_NAME")?;
+    if environment.trim().is_empty() {
+        return Err(ConfigError::Invalid {
+            env: "ENV_NAME",
+            reason: "must not be empty".to_owned(),
+        });
+    }
     let db = DbConfig {
         host,
         port: match host_port {
@@ -275,8 +295,8 @@ pub fn load_from<S: std::hash::BuildHasher>(
         name: raw.string("DB_NAME")?,
         sslmode: ssl_mode(raw.string("DB_SSLMODE")?)?,
         migrations_dir: PathBuf::from(raw.string("MIGRATIONS_DIR")?),
-        pool_max: pool_max(parse_value("PG_POOL_MAX", &raw.required("PG_POOL_MAX")?)?)?,
-        pool_min: raw.parse("PG_POOL_MIN")?,
+        pool_max,
+        pool_min,
         connect_timeout: non_zero(
             "PG_POOL_CONN_TIMEOUT",
             Duration::from_secs(raw.parse("PG_POOL_CONN_TIMEOUT")?),
@@ -291,7 +311,7 @@ pub fn load_from<S: std::hash::BuildHasher>(
     Ok(Config {
         app: AppConfig {
             name: raw.string("APP_NAME")?,
-            environment: raw.string("ENV_NAME")?,
+            environment,
             debug: parse_bool(&raw.string("DEBUG")?).ok_or_else(|| ConfigError::Invalid {
                 env: "DEBUG",
                 reason: "expected a boolean".to_owned(),
@@ -391,7 +411,8 @@ fn parse_bool(s: &str) -> Option<bool> {
     }
 }
 
-/// Аналог Go `net.SplitHostPort` для `DB_HOST`; без двоеточия порт не задан.
+/// Аналог Go `net.SplitHostPort` для `DB_HOST`; поддерживает `host`, `host:port`,
+/// голый IPv6 (`::1`), `[::1]` и `[::1]:port`.
 fn split_host(value: String) -> Result<(String, Option<u16>), ConfigError> {
     let invalid = |reason: String| ConfigError::Invalid {
         env: "DB_HOST",
@@ -400,21 +421,27 @@ fn split_host(value: String) -> Result<(String, Option<u16>), ConfigError> {
     if !value.contains(':') {
         return Ok((value, None));
     }
-    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
+    if let Some(rest) = value.strip_prefix('[') {
         let (host, tail) = rest
             .split_once(']')
             .ok_or_else(|| invalid(format!("missing ']' in address {value:?}")))?;
+        if tail.is_empty() {
+            return Ok((host.to_owned(), None));
+        }
         let port = tail
             .strip_prefix(':')
-            .ok_or_else(|| invalid(format!("missing port in address {value:?}")))?;
-        (host, port)
-    } else {
-        let (host, port) = value.split_once(':').unwrap_or((&value, ""));
-        if port.contains(':') {
-            return Err(invalid(format!("too many colons in address {value:?}")));
-        }
-        (host, port)
-    };
+            .ok_or_else(|| invalid(format!("unexpected suffix {tail:?} in address {value:?}")))?
+            .parse::<u16>()
+            .map_err(|e| invalid(format!("invalid port in {value:?}: {e}")))?;
+        return Ok((host.to_owned(), Some(port)));
+    }
+    if value.parse::<std::net::IpAddr>().is_ok() {
+        return Ok((value, None));
+    }
+    let (host, port) = value.split_once(':').unwrap_or((&value, ""));
+    if port.contains(':') {
+        return Err(invalid(format!("too many colons in address {value:?}")));
+    }
     let port = port
         .parse::<u16>()
         .map_err(|e| invalid(format!("invalid port {port:?}: {e}")))?;
@@ -539,7 +566,7 @@ mod tests {
         assert_eq!(cfg.db.connect_timeout, Duration::from_secs(2));
         assert_eq!(cfg.db.acquire_timeout, Duration::from_secs(2));
         assert_eq!(cfg.db.migrations_dir, PathBuf::from("migrations"));
-        assert_eq!(cfg.log.level, tracing::Level::DEBUG);
+        assert_eq!(cfg.log.level, tracing::Level::INFO);
         assert_eq!(cfg.tracing.url, "jaeger:4317");
     }
 
@@ -778,6 +805,50 @@ mod tests {
             .unwrap()
             .to_url_lossy();
         assert_eq!(url.password(), Some(encoded.as_str()));
+    }
+
+    #[test]
+    fn dsn_brackets_ipv6_host() {
+        for (input, expected_port) in [("::1", 5432), ("[::1]", 5432), ("[::1]:5435", 5435)] {
+            let e = env_with_password(&[("DB_HOST", input)]);
+            let db = load_from(&json_file(), &e).unwrap().db;
+            assert_eq!(db.host, "::1", "{input}");
+            assert_eq!(db.port, expected_port, "{input}");
+            assert!(
+                db.dsn().contains(&format!("@[::1]:{expected_port}/")),
+                "{input}: {}",
+                db.dsn()
+            );
+            let options = crate::database::connect_options(&db.dsn(), false).unwrap();
+            assert_eq!(options.get_host(), "::1", "{input}");
+            assert_eq!(options.get_port(), expected_port, "{input}");
+        }
+    }
+
+    #[test]
+    fn pool_min_exceeding_pool_max_is_rejected() {
+        let e = env_with_password(&[("PG_POOL_MAX", "2"), ("PG_POOL_MIN", "5")]);
+        let err = load_from(&json_file(), &e).unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::Invalid {
+                env: "PG_POOL_MIN",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn empty_env_name_is_rejected() {
+        let e = env_with_password(&[("ENV_NAME", "")]);
+        let err = load_from(&json_file(), &e).unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::Invalid {
+                env: "ENV_NAME",
+                ..
+            }
+        ));
     }
 
     #[test]

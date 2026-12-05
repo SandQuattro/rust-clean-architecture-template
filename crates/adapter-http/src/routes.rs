@@ -45,7 +45,11 @@ fn api_info(api: TransformOpenApi<'_>) -> TransformOpenApi<'_> {
             SecurityScheme::Http {
                 scheme: "bearer".to_owned(),
                 bearer_format: Some("JWT".to_owned()),
-                description: None,
+                description: Some(
+                    "Declared for OpenAPI parity with go-clean-architecture-template; \
+                     authentication middleware is not enabled in this template."
+                        .to_owned(),
+                ),
                 #[allow(
                     clippy::default_trait_access,
                     reason = "IndexMap is an indirect type from aide"
@@ -120,7 +124,7 @@ pub fn build<U: UserUseCase>(usecase: U) -> (Router, OpenApi) {
                              an `id` field in the body is rejected with 422.",
                         )
                         .tag(TAG),
-                    400, 404, 422, 500, 503
+                    400, 404, 408, 413, 422, 500, 503
                 )
                 })
                 .delete_with(handlers::delete_user::<U>, |op| {
@@ -146,6 +150,8 @@ pub fn build<U: UserUseCase>(usecase: U) -> (Router, OpenApi) {
                             .tag(TAG)
                             .response_with::<201, Json<UserDto>, _>(|r| r.description("Created")),
                         400,
+                        408,
+                        413,
                         422,
                         500,
                         503
@@ -162,7 +168,9 @@ pub fn build<U: UserUseCase>(usecase: U) -> (Router, OpenApi) {
                             .tag(TAG),
                         400,
                         404,
+                        408,
                         409,
+                        413,
                         422,
                         500,
                         503

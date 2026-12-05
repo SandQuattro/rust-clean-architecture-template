@@ -20,6 +20,6 @@
     "health_check_period": 2
   },
   "logger": {
-    "level": "DEBUG"
+    "level": "INFO"
   }
 }

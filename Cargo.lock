@@ -18,6 +18,7 @@ dependencies = [
  "serde_path_to_error",
  "tokio",
  "tower",
+ "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
 ]

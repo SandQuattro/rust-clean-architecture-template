@@ -19,4 +19,4 @@ connect_timeout = 1
 health_check_period = 1
 
 [logger]
-level = "DEBUG"
+level = "INFO"

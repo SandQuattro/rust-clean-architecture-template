@@ -1,17 +1,22 @@
 //! Экстракторы с валидацией: десериализация, затем `garde::Validate`.
 //! Нарушения дают 422 с `errors[]` в стиле Huma, неразбираемый JSON — 400.
 
+use std::error::Error as StdError;
+
 use aide::{OperationInput, generate::GenContext, openapi::Operation};
 use axum::{
     body::Bytes,
     extract::{
-        FromRequest, FromRequestParts, Path, Request, path::ErrorKind, rejection::PathRejection,
+        FromRequest, FromRequestParts, Path, Request,
+        path::ErrorKind,
+        rejection::{BytesRejection, FailedToBufferBody, PathRejection},
     },
     http::{StatusCode, request::Parts},
 };
 use garde::Validate;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
+use tower_http::timeout::TimeoutError;
 
 use crate::problem::{ErrorDetail, Problem};
 
@@ -46,10 +51,10 @@ where
     type Rejection = Problem;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Problem> {
-        // Чтение через `Bytes` подчиняется `DefaultBodyLimit`; статус отказа (413) сохраняется.
+        // Чтение через `Bytes` подчиняется `DefaultBodyLimit` (413) и `RequestBodyDeadlineLayer` (408).
         let bytes = Bytes::from_request(req, state)
             .await
-            .map_err(|r| Problem::new(r.status(), r.body_text()))?;
+            .map_err(|rej| bytes_problem(&rej))?;
 
         let mut de = serde_json::Deserializer::from_slice(&bytes);
         let value: T = serde_path_to_error::deserialize(&mut de).map_err(|e| {
@@ -109,6 +114,33 @@ fn path_problem(rej: &PathRejection) -> Problem {
         }]),
         None => rejection_problem(rej),
     }
+}
+
+/// Преобразует ошибку буферизации тела запроса в `Problem`, не раскрывая внутренние тексты hyper/tower.
+fn bytes_problem(rej: &BytesRejection) -> Problem {
+    if let BytesRejection::FailedToBufferBody(err) = rej {
+        if matches!(err, FailedToBufferBody::LengthLimitError(_)) {
+            return Problem::new(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+        }
+        if has_timeout_source(err) {
+            return Problem::new(StatusCode::REQUEST_TIMEOUT, "request body timed out");
+        }
+        tracing::warn!(error = %err, "failed to buffer request body");
+        return Problem::new(StatusCode::BAD_REQUEST, "failed to read request body");
+    }
+    tracing::warn!(error = %rej.body_text(), status = %rej.status(), "unexpected body extraction rejection");
+    Problem::new(rej.status(), "failed to read request body")
+}
+
+fn has_timeout_source(err: &(dyn StdError + 'static)) -> bool {
+    let mut current = err.source();
+    while let Some(source) = current {
+        if source.is::<TimeoutError>() {
+            return true;
+        }
+        current = source.source();
+    }
+    false
 }
 
 /// Отказ без привязки к параметру. 500 (например, `MissingPathParams`) — ошибка сервера:

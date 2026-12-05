@@ -20,7 +20,7 @@ services:
     ports:
       - "16687:16686" # http://localhost:16687 Jaeger UI
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.2.1
     ports:
       - "9091:9090"
     volumes:
@@ -29,7 +29,7 @@ services:
       - '--config.file=/etc/prometheus/prometheus.yml'
     restart: unless-stopped
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:11.5.2
     ports:
       - "127.0.0.1:3001:3000"
     volumes:
@@ -49,10 +49,11 @@ services:
         APP_VERSION: ${APP_VERSION:-dev}
     ports:
       - "9001:8000"
+    stop_grace_period: 20s
     environment:
       DEBUG: ${DEBUG:-false}
       DB_PASSWORD: ${DB_PASSWORD:?задайте DB_PASSWORD в окружении или в .env (см. README)}
-      ENV_NAME: ${ENV_NAME}
+      ENV_NAME: ${ENV_NAME:-prod}
       # профиль кучи jemalloc, например: prof:true,prof_active:true,lg_prof_sample:19
       _RJEM_MALLOC_CONF: ${MALLOC_CONF:-}
     deploy:
@@ -65,6 +66,7 @@ services:
       jaeger:
         condition: service_started
   integration-tests:
+    profiles: ["test"]
     build:
       context: .
       dockerfile: integration-tests/Dockerfile

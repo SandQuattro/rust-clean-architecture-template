@@ -1,5 +1,12 @@
 target/
 bin/
 pg_volume*
+grafana_volume/
+prometheus_volume/
+k6-results/
 .git
 .superpowers/
+.env
+.env.*
+*.heap
+*.cpu
