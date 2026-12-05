@@ -23,12 +23,14 @@
 | Метрики | metrics, metrics-exporter-prometheus, metrics-process | 0.24.6, 0.18.3, 2.4.3 |
 | Аллокатор | tikv-jemallocator | 0.7.0 |
 | Профиль кучи | jemalloc_pprof | 0.9.0 |
+| CPU-профиль | pprof (`protobuf-codec`) | 0.15.0 |
+| Инспектор Tokio (опц. фича `tokio-console`) | console-subscriber | 0.5.0 |
 | Ошибки | thiserror | 2.0.21 |
 | Моки (dev) | mockall | 0.15.0 |
 | Интеграционные тесты (dev) | reqwest | 0.13.5 |
 | Бенчмарки (dev) | criterion | 0.8.2 |
 
-Дополнительные инструменты ставятся в `./bin` с закреплёнными версиями (`cargo install --locked --root ./bin`): sqlx-cli 0.9.0, cargo-deny 0.20.2.
+Дополнительные инструменты ставятся в `./bin` с закреплёнными версиями (`cargo install --locked --root ./bin`): sqlx-cli 0.9.0, cargo-deny 0.20.2, cargo-machete 0.10.1.
 
 ## Структура workspace
 
@@ -249,7 +251,21 @@ OpenAPI 3.1 генерируется из типов и обработчиков
   Имена функций добавляет фича `symbolize` крейта `jemalloc_pprof`: символизация идёт в приложении при запросе профиля (через `backtrace`), по символам самого бинарного файла, поэтому `strip` в релизной сборке включать нельзя. Для `go tool pprof` бинарный файл не нужен.
 
   Без запуска с профилированием эндпоинт отвечает 503, на macOS и других ОС, кроме Linux, — 501.
-- **CPU-профилирование:** эндпоинта нет, используются внешние инструменты: `perf record -g -p <pid>` (Linux) или `samply record -p <pid>`.
+- **CPU-профилирование** (Unix: Linux и macOS, только `ENV_NAME=dev`): эндпоинт `/debug/pprof/profile` на базе `pprof-rs` (`protobuf-codec`). Параметры запроса: `seconds` (по умолчанию `30`, диапазон `1..=300`) и `frequency` (по умолчанию `100` Гц, диапазон `1..=1000`). Одновременно выполняется один сбор (повторный параллельный запрос получает 409, невалидные параметры — 422, вне Unix — 501).
+
+  ```
+  make cpuprof                                    # сохраняет /debug/pprof/profile?seconds=30 в app.cpu
+  CPU_SECONDS=15 make cpuprof                     # задать длительность
+  go tool pprof -http=:8080 app.cpu
+  ```
+
+  Для production-среды (где dev-маршруты выключены) используются внешние инструменты: `perf record -g -p <pid>` (Linux) или `samply record -p <pid>`.
+- **Инспектор async-задач (`tokio-console`):** подключается опциональной фичей `tokio-console` (в release/production-сборку не входит и не добавляет накладных расходов):
+
+  ```
+  make run-console                                # запускает с RUSTFLAGS="--cfg tokio_unstable" и фичей tokio-console
+  tokio-console                                   # подключение к 127.0.0.1:6669 (переопределяется TOKIO_CONSOLE_BIND)
+  ```
 - **Бенчмарк** горячего пути `users-with-orders` (`make bench`, criterion): 1000 пользователей по 10 заказов, преобразование в DTO и `serde_json::to_vec` занимают 280,8 мкс на итерацию (Apple M4 Pro). Это измерение только преобразования и сериализации, а не всего сервиса.
 
 ## Миграции
@@ -325,6 +341,6 @@ make spike [BASE_URL=http://localhost:9001] [TARGET=rust]
 
 ## Прочее
 
-- `make lint` (rustfmt и clippy с `-D warnings`), `make deny` (лицензии, advisories, источники), `make fmt`.
+- `make check` — полный набор статических проверок: `make lint` (`rustfmt` и `clippy` с `-D warnings`), `make deny` (лицензии, advisories, источники) и `make machete` (неиспользуемые зависимости в `Cargo.toml`); форматирование — `make fmt`.
 - `make k8s-deploy` / `k8s-delete` / `k8s-status` / `k8s-logs` — манифест `k8s.yaml` для Minikube. Secret `app-secrets` в манифесте не хранится: `make k8s-deploy` создаёт его из переменной окружения `DB_PASSWORD`.
-- В `[workspace.lints]`: `unsafe_code = "forbid"`; `unwrap_used`, `expect_used`, `panic`, `dbg_macro`, `todo` запрещены вне тестов.
+- В `[workspace.lints]`: `unsafe_code = "forbid"`, `clippy::pedantic`, `large_futures = "warn"`, а `unwrap_used`, `expect_used`, `panic`, `unimplemented`, `todo`, `dbg_macro`, `print_stdout`, `print_stderr`, `await_holding_lock` запрещены (`deny`; в тестах `clippy.toml` разрешает `unwrap`/`expect`/`panic`).

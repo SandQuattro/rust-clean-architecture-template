@@ -143,7 +143,7 @@ pub async fn serve(
         .unwrap_or(signalled))
 }
 
-/// Как TCP_NODELAY по умолчанию в Go (net.TCPConn): без него мелкие ответы keep-alive
+/// Как `TCP_NODELAY` по умолчанию в Go (`net.TCPConn`): без него мелкие ответы keep-alive
 /// ждут Nagle и delayed ACK.
 fn set_nodelay(stream: &TcpStream) {
     if let Err(err) = stream.set_nodelay(true) {

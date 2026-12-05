@@ -20,7 +20,13 @@ async fn main() -> ExitCode {
     let cfg = match config::load() {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("failed to load config: {err}");
+            #[allow(
+                clippy::print_stderr,
+                reason = "tracing subscriber is not initialized yet"
+            )]
+            {
+                eprintln!("failed to load config: {err}");
+            }
             return ExitCode::FAILURE;
         }
     };
@@ -34,7 +40,13 @@ async fn main() -> ExitCode {
     }) {
         Ok(telemetry) => telemetry,
         Err(err) => {
-            eprintln!("failed to init telemetry: {err}");
+            #[allow(
+                clippy::print_stderr,
+                reason = "tracing subscriber is not initialized yet"
+            )]
+            {
+                eprintln!("failed to init telemetry: {err}");
+            }
             return ExitCode::FAILURE;
         }
     };

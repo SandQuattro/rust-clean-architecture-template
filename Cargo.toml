@@ -39,6 +39,8 @@ tower = "0.5.3"
 tower-http = { version = "0.7.1", default-features = false }
 axum-tracing-opentelemetry = { version = "0.42.1", default-features = false }
 jemalloc_pprof = { version = "0.9.0", default-features = false, features = ["symbolize"] }
+pprof = { version = "0.15.0", default-features = false, features = ["protobuf-codec"] }
+console-subscriber = "0.5.0"
 reqwest = { version = "0.13.5", default-features = false }
 criterion = "0.8.2"
 
@@ -46,8 +48,20 @@ criterion = "0.8.2"
 unsafe_code = "forbid"
 
 [workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Внутренний сервис (publish = false): библиотечные требования документации и must_use дают шум.
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+module_name_repetitions = "allow"
+# Сервисные ограничения: запрет паник, отладочного вывода и блокировки async-рантайма.
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
-dbg_macro = "deny"
+unimplemented = "deny"
 todo = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+await_holding_lock = "deny"
+large_futures = "warn"

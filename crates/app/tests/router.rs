@@ -10,6 +10,7 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
+    clippy::unused_async_trait_impl,
     reason = "test-only helpers"
 )]
 
@@ -498,9 +499,10 @@ async fn metrics_report_shed_requests() {
 async fn dev_routes_disabled_in_prod() {
     let server = Server::start(Mode::Block, settings()).await;
 
-    let resp = server.get("/debug/pprof/heap").await;
-
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    for path in ["/debug/pprof/heap", "/debug/pprof/profile?seconds=1"] {
+        let resp = server.get(path).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+    }
 }
 
 #[tokio::test]
@@ -524,6 +526,71 @@ async fn dev_routes_serve_heap_profile_endpoint() {
     };
     assert_eq!(resp.status(), expected);
     assert_eq!(resp.headers()[CONTENT_TYPE], "application/problem+json");
+}
+
+/// CPU-профилирование использует глобальный мьютекс процесса (`pprof`), поэтому
+/// сценарии валидации, успешного сбора и конкурентного отказа проверяются последовательно
+/// в одном тесте без гонок между параллельными тестами процесса.
+#[tokio::test]
+async fn dev_routes_serve_cpu_profile_endpoint() {
+    let server = Server::start(
+        Mode::Block,
+        RouterSettings {
+            dev_routes: true,
+            ..settings()
+        },
+    )
+    .await;
+
+    if !cfg!(unix) {
+        let resp = server.get("/debug/pprof/profile?seconds=1").await;
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(resp.headers()[CONTENT_TYPE], "application/problem+json");
+        return;
+    }
+
+    for path in [
+        "/debug/pprof/profile?seconds=0",
+        "/debug/pprof/profile?seconds=301",
+        "/debug/pprof/profile?frequency=0",
+        "/debug/pprof/profile?frequency=1001",
+        "/debug/pprof/profile?seconds=abc",
+        "/debug/pprof/profile?unknown=1",
+    ] {
+        let resp = server.get(path).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{path}");
+        assert_eq!(
+            resp.headers()[CONTENT_TYPE],
+            "application/problem+json",
+            "{path}"
+        );
+    }
+
+    // Параллельный запуск: второй запрос получает 409, пока идёт первый сбор;
+    // первый завершается 200 и возвращает непустой protobuf-профиль.
+    let first_url = format!(
+        "{}/debug/pprof/profile?seconds=1&frequency=100",
+        server.base
+    );
+    let first_client = server.client.clone();
+    let first = tokio::spawn(async move { first_client.get(first_url).send().await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let second = server.get("/debug/pprof/profile?seconds=1").await;
+    assert_eq!(second.status(), StatusCode::CONFLICT);
+    assert_eq!(second.headers()[CONTENT_TYPE], "application/problem+json");
+
+    let first_resp = tokio::time::timeout(WAIT, first)
+        .await
+        .expect("first CPU profile must finish")
+        .unwrap();
+    assert_eq!(first_resp.status(), StatusCode::OK);
+    assert_eq!(
+        first_resp.headers()[CONTENT_TYPE],
+        "application/octet-stream"
+    );
+    let body = first_resp.bytes().await.unwrap();
+    assert!(!body.is_empty(), "CPU profile protobuf must not be empty");
 }
 
 #[tokio::test]

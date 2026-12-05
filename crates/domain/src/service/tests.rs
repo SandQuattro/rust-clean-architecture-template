@@ -65,7 +65,7 @@ async fn find_all_users_saturates_offset() {
         .await
         .unwrap();
 
-    assert!(res.is_empty());
+    assert_eq!(res, []);
 }
 
 #[tokio::test]

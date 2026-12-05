@@ -88,6 +88,7 @@ pub fn render(handle: &PrometheusHandle, pool: &PgPool) -> String {
     handle.render()
 }
 
+#[allow(clippy::cast_precision_loss, reason = "Prometheus gauges use f64")]
 fn record_pool(pool: &PgPool) {
     let size = f64::from(pool.size());
     // Число соединений далеко от предела точности f64.
@@ -108,6 +109,7 @@ pub(crate) fn allocator_stats() -> Result<(usize, usize), tikv_jemalloc_ctl::Err
 }
 
 #[cfg(not(target_env = "msvc"))]
+#[allow(clippy::cast_precision_loss, reason = "Prometheus gauges use f64")]
 fn record_allocator() {
     match allocator_stats() {
         Ok((allocated, resident)) => {

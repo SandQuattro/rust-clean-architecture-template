@@ -222,7 +222,10 @@ pub fn load() -> Result<Config, ConfigError> {
 /// Порядок поиска файла: `CONFIG_PATH`; `config/config.toml`, `config/config.json`
 /// от рабочей директории; те же файлы в корне репозитория относительно крейта.
 /// Если ничего не найдено, возвращается первый кандидат (ошибка будет понятной).
-pub fn config_path(env: &HashMap<String, String>, cwd: &Path) -> PathBuf {
+pub fn config_path<S: std::hash::BuildHasher>(
+    env: &HashMap<String, String, S>,
+    cwd: &Path,
+) -> PathBuf {
     if let Some(path) = env.get("CONFIG_PATH").filter(|p| !p.is_empty()) {
         return PathBuf::from(path);
     }
@@ -241,7 +244,10 @@ pub fn config_path(env: &HashMap<String, String>, cwd: &Path) -> PathBuf {
 }
 
 /// Чистая функция загрузки: файл + умолчания + переопределения из `env`.
-pub fn load_from(file: &Path, env: &HashMap<String, String>) -> Result<Config, ConfigError> {
+pub fn load_from<S: std::hash::BuildHasher>(
+    file: &Path,
+    env: &HashMap<String, String, S>,
+) -> Result<Config, ConfigError> {
     if !file.is_file() {
         return Err(ConfigError::FileNotFound(file.to_path_buf()));
     }

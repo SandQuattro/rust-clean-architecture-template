@@ -1,6 +1,7 @@
 .DEFAULT_GOAL := help
 
 CARGO_DENY := ./bin/bin/cargo-deny
+CARGO_MACHETE := ./bin/bin/cargo-machete
 CARGO_SQLX := ./bin/bin/cargo-sqlx
 CARGO_LLVM_COV := ./bin/bin/cargo-llvm-cov
 PREPARE_DB_URL := postgres://postgres@127.0.0.1:5436/sqlx_prepare
@@ -18,10 +19,12 @@ BASE_URL ?= http://localhost:9001
 TARGET ?= rust
 K6_ARGS ?=
 HEAP_FILE ?= app.heap
+CPU_FILE ?= app.cpu
+CPU_SECONDS ?= 30
 # Локальный k6, если установлен; иначе закреплённый образ в docker.
 K6 = $(if $(shell command -v k6),k6,docker run --rm -i --network host --user $(shell id -u):$(shell id -g) -v $(CURDIR):/work -w /work $(K6_IMAGE))
 
-.PHONY: help fmt lint deny tests test-coverage test-db test-db-drop sqlx-prepare build run docker dc cleandc new-migration migrations-status test-integration load spike bench heapprof k8s-deploy k8s-delete k8s-status k8s-logs
+.PHONY: help fmt lint deny machete check tests test-coverage test-db test-db-drop sqlx-prepare build run run-console docker dc cleandc new-migration migrations-status test-integration load spike bench heapprof cpuprof k8s-deploy k8s-delete k8s-status k8s-logs
 
 help: ## Показать список целей
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
@@ -38,6 +41,14 @@ $(CARGO_DENY):
 
 deny: $(CARGO_DENY) ## Проверить лицензии, advisories и источники зависимостей
 	$(CARGO_DENY) check
+
+$(CARGO_MACHETE):
+	cargo install --locked --root ./bin cargo-machete@0.10.1
+
+machete: $(CARGO_MACHETE) ## Проверить неиспользуемые зависимости в Cargo.toml
+	$(CARGO_MACHETE)
+
+check: lint deny machete ## Полная статическая проверка (fmt, clippy, deny, machete)
 
 tests: export DATABASE_URL ?= $(TEST_DATABASE_URL)
 tests: ## Юнит-тесты (без integration-tests); нужна БД из make test-db или DATABASE_URL
@@ -80,6 +91,9 @@ build: ## Собрать release-бинарник с версией
 run: ## Запустить приложение локально (нужны Postgres и DB_PASSWORD, PG_POOL_MAX)
 	cargo run -p app
 
+run-console: ## Запустить приложение с поддержкой tokio-console (порт 6669)
+	RUSTFLAGS="--cfg tokio_unstable" cargo run -p app --features tokio-console
+
 docker: ## Запустить приложение в docker-контейнере
 	docker build --build-arg APP_VERSION=$(VERSION) -t rust-template .
 	docker run --rm \
@@ -119,6 +133,10 @@ bench: ## Criterion-бенчмарк преобразования и сериа�
 heapprof: ## Снять профиль кучи с dev-приложения в app.heap или HEAP_FILE (нужен запуск с MALLOC_CONF, Linux)
 	curl -fsS -o $(HEAP_FILE) $(BASE_URL)/debug/pprof/heap
 	@echo "Профиль сохранён в $(HEAP_FILE). Просмотр: go tool pprof -http=:8080 $(HEAP_FILE)"
+
+cpuprof: ## Снять CPU-профиль с dev-приложения в app.cpu или CPU_FILE (CPU_SECONDS=30)
+	curl -fsS -o $(CPU_FILE) "$(BASE_URL)/debug/pprof/profile?seconds=$(CPU_SECONDS)"
+	@echo "Профиль сохранён в $(CPU_FILE). Просмотр: go tool pprof -http=:8080 $(CPU_FILE)"
 
 k8s-deploy: ## Задеплоить приложение в Minikube (нужен DB_PASSWORD в окружении)
 	@test -n "$$DB_PASSWORD" || { echo "DB_PASSWORD is not set" >&2; exit 1; }
