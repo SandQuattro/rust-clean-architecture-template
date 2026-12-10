@@ -17,9 +17,15 @@ Dependency versions are pinned in `[workspace.dependencies]` of the root `Cargo.
 - `make build` — release build with `APP_VERSION` injected (`git describe`), read at compile time via `option_env!`
 
 ### Tests
-- `make tests` — unit tests (`cargo test --workspace --exclude integration-tests`); `adapter-postgres` and DB-backed `app` tests use `#[sqlx::test]` and need `DATABASE_URL` (the target defaults it to `postgres://postgres@127.0.0.1:5436/postgres`, the database from `make test-db`: trust auth, bound to 127.0.0.1, waits for `pg_isready`; `make test-db-drop` removes it)
-- `make test-coverage` — cargo-llvm-cov (installed into `./bin`, pinned version) over the workspace without `integration-tests`, HTML report in `target/llvm-cov/html`
-- Single test: `cargo test -p app --test router <name>`; per crate: `cargo test -p domain`
+- **Fast iteration loop** (recommended for agents & local edits — avoid linking the entire workspace on every tweak):
+  1. `cargo clippy -p <crate> --all-targets -- -D warnings` (no linker) + `make tests-fast` (no Postgres: `domain`, `adapter-http`, `app --lib`) or targeted `cargo test -p app --test integration <module>::<name>`
+  2. Run full workspace gate (`make check` + `make tests`) before finishing a change
+- `make tests-fast` — fast unit tests without PostgreSQL (`domain`, `adapter-http`, `app --lib`)
+- `make tests` — all unit and DB-backed tests (`cargo test --workspace --exclude integration-tests`); `adapter-postgres` and DB-backed `app` tests use `#[sqlx::test]` and need `DATABASE_URL` (defaults to `postgres://postgres@127.0.0.1:5436/postgres` from `make test-db`: trust auth, bound to 127.0.0.1, waits for `pg_isready`; `make test-db-drop` removes it)
+- `make test-coverage` — cargo-llvm-cov (installed into `./bin`, pinned version) over the workspace without `integration-tests`, HTML report in `target/llvm-cov/html` (pass `OPEN=1` to open browser)
+- Single test: `cargo test -p app --test integration router::<name>`; per crate: `cargo test -p domain`
+- **Integration test layout rule**: keep integration tests in a single binary per crate (`tests/integration/main.rs` + `mod ...;`) so Cargo links once instead of N binaries. Create a separate top-level `tests/*.rs` file ONLY when process-global state requires OS-process isolation (like `crates/app/tests/panic_hook.rs`, which installs `std::panic::set_hook`).
+- **Debug profile & `target/` hygiene**: root `Cargo.toml` sets `[profile.dev] debug = "line-tables-only"` and `[profile.dev.package."*"] debug = 0` (inherited by `test`; cuts test binaries and `target/` by several× while keeping `file:line` in panics/backtraces; override with `CARGO_PROFILE_TEST_DEBUG=2` for full DWARF in a debugger). Never enable `strip` in `release` (`jemalloc_pprof` needs symbols). Keep thin lower crates (`domain` depends only on `thiserror`) so edits don't trigger full-workspace relinks.
 - Integration tests (`integration-tests/`, a workspace member excluded from `default-members`) run against a live app: `HOST=localhost PORT=9001 cargo test -p integration-tests`, or as the `integration-tests` compose service (`make test-integration`); `SKIP_INTEGRATION_TESTS=1` skips them. A successful transfer is unreachable via the public API (new users start with zero balance)
 - `make bench` — criterion bench `users_with_orders` (DTO conversion + JSON serialization of 1000 users x 10 orders)
 - `make load` / `make spike` — k6 scenarios from `load-test/` (local k6, else pinned `grafana/k6` in docker); `BASE_URL` (default `http://localhost:9001`) and `TARGET` (label of the summary file `k6-results/<scenario>-<target>.json`) are overridable, extra k6 flags go in `K6_ARGS`

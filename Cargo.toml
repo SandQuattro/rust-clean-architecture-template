@@ -65,3 +65,12 @@ print_stdout = "deny"
 print_stderr = "deny"
 await_holding_lock = "deny"
 large_futures = "warn"
+
+[profile.dev]
+# Полный DWARF (`debug = 2`) на всём графе async-зависимостей раздувает бинари и `target/` в 5-10x.
+# `line-tables-only` сохраняет имена функций и `file:line` в паниках/backtrace для своего кода;
+# для отладчика (GDB/LLDB): `CARGO_PROFILE_DEV_DEBUG=2` или `CARGO_PROFILE_TEST_DEBUG=2`.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0

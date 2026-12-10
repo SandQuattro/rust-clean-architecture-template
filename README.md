@@ -81,9 +81,10 @@ make check              # fmt --check + clippy (-D warnings) + cargo-deny + carg
 make fmt                # форматировать код
 
 # Тесты и покрытие
+make tests-fast         # быстрые юнит-тесты без PostgreSQL (domain, adapter-http, app --lib)
 make test-db            # поднять одноразовый Postgres (127.0.0.1:5436, trust)
 make tests              # юнит- и DB-тесты (#[sqlx::test]) без integration-tests
-make test-coverage      # HTML-отчёт покрытия (cargo-llvm-cov → target/llvm-cov/html)
+make test-coverage      # HTML-отчёт покрытия (cargo-llvm-cov → target/llvm-cov/html; OPEN=1 открыть браузер)
 make test-db-drop       # удалить тестовый контейнер
 make test-integration   # интеграционные тесты в docker compose
 
@@ -162,3 +163,27 @@ make spike [BASE_URL=http://localhost:9001] [TARGET=rust]
 | `spike` (до 2000 req/s) | Go | 732,3 | 2,14 | 7,45 | 228,0 | 88,2 / 81,5 MiB |
 
 Оба стека прошли прогон без 5xx и проходят общий набор `integration-tests` (12/12).
+
+## Скорость сборки, тесты и `git worktree`
+
+Настройки шаблона учитывают главные узкие места крупных Rust-workspace (линковка, DWARF, I/O и работа нескольких AI-агентов в параллельных worktree):
+
+- **Один integration-бинарь на крейт:** каждый верхнеуровневый `tests/*.rs` в Cargo линкуется в отдельный исполняемый файл со всеми зависимостями. Поэтому интеграционные тесты группируются в `tests/integration/main.rs` (`mod database; mod router; mod server;`). Отдельный файл в `tests/*.rs` заводится **только** при необходимости изоляции процесс-глобального состояния (как `crates/app/tests/panic_hook.rs` для `std::panic::set_hook`).
+- **Облегчённый `dev`/`test` профиль (`Cargo.toml`):** `[profile.dev] debug = "line-tables-only"` и `[profile.dev.package."*"] debug = 0` (наследуется `test`) — убирают ~80–90% объёма DWARF из зависимостей и в разы ускоряют линковку, сохраняя `file:line` в паниках и backtrace. Для полной отладки в GDB/LLDB достаточно `CARGO_PROFILE_TEST_DEBUG=2` (или `CARGO_PROFILE_DEV_DEBUG=2`). Профиль `release` не стрипается — символы нужны для `jemalloc_pprof`.
+- **Быстрый контур итераций:** на каждую правку используйте `cargo clippy -p <crate> --all-targets` (не запускает линковщик) + `make tests-fast` / точечный `cargo test -p app --test integration router::<test>`, а полный `make check && make tests` — как финальный гейт.
+- **Тонкие нижние крейты:** `domain` зависит только от `thiserror`, адаптеры не зависят друг от друга — правка в HTTP или БД не пересобирает лишние части графа.
+- **Локальное окружение хоста (`~/.cargo/config.toml`):** настройки ниже зависят от машины и намеренно не зашиты в репозиторий, но сильно ускоряют большие проекты и параллельные `git worktree`:
+  - держите `CARGO_TARGET_DIR` на быстром обычном SSD/NVMe **без LVM VDO / блочной дедупликации** (и периодически чистите `cargo-sweep`);
+  - при работе с несколькими `git worktree` подключите `sccache`, чтобы шарить скомпилированные крейты между ветками;
+  - на Linux ставьте `mold` вместо стандартного линковщика, а на машинах со слабым диском ограничивайте `build.jobs`, чтобы N параллельных многопоточных линковщиков не упирались в I/O и RAM:
+
+```toml
+# ~/.cargo/config.toml (пример для Linux)
+[build]
+rustc-wrapper = "sccache"
+# jobs = 4 # ограничить при слабом диске / большом числе worktree
+
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+```

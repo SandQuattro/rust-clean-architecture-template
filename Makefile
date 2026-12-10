@@ -24,7 +24,7 @@ CPU_SECONDS ?= 30
 # Локальный k6, если установлен; иначе закреплённый образ в docker.
 K6 = $(if $(shell command -v k6),k6,docker run --rm -i --network host --user $(shell id -u):$(shell id -g) -v $(CURDIR):/work -w /work $(K6_IMAGE))
 
-.PHONY: help fmt lint deny machete check tests test-coverage test-db test-db-drop sqlx-prepare build run run-console docker dc cleandc new-migration migrations-status test-integration load spike bench heapprof cpuprof k8s-deploy k8s-delete k8s-status k8s-logs
+.PHONY: help fmt lint deny machete check tests-fast tests test-coverage test-db test-db-drop sqlx-prepare build run run-console docker dc cleandc new-migration migrations-status test-integration load spike bench heapprof cpuprof k8s-deploy k8s-delete k8s-status k8s-logs
 
 help: ## Показать список целей
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
@@ -49,6 +49,11 @@ machete: $(CARGO_MACHETE) ## Проверить неиспользуемые з�
 	$(CARGO_MACHETE)
 
 check: lint deny machete ## Полная статическая проверка (fmt, clippy, deny, machete)
+
+tests-fast: ## Быстрые юнит-тесты без PostgreSQL (domain, adapter-http, app --lib)
+	cargo test -p domain --lib
+	cargo test -p adapter-http --lib
+	cargo test -p app --lib
 
 tests: export DATABASE_URL ?= $(TEST_DATABASE_URL)
 tests: ## Юнит-тесты (без integration-tests); нужна БД из make test-db или DATABASE_URL
